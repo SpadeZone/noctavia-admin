@@ -25,6 +25,10 @@ $('#logoutBtn').onclick=async()=>{await db.auth.signOut();location.reload()};
 let activeChapterId=null, saveTimer=null, loadingChapter=false, draggedChapterId=null, reorderBusy=false;
 const editor=$('#manuscriptEditor'), titleInput=$('#chapterTitle');
 const backupKey=id=>'noctavia-manuscript-'+id;
+const newDraftKey=novelId=>'noctavia-new-manuscript-'+novelId;
+function readLocalBackup(key){try{const raw=localStorage.getItem(key);if(!raw)return null;const b=JSON.parse(raw);return b&&typeof b==='object'&&typeof b.html==='string'?b:null;}catch{return null;}}
+function writeLocalBackup(key,data){try{localStorage.setItem(key,JSON.stringify({...data,updatedAt:Date.now()}));return true;}catch(err){setEditorMessage('Local backup could not be stored. Export this chapter as HTML now. '+(err.message||String(err)));return false;}}
+function removeLocalBackup(key){try{localStorage.removeItem(key);}catch{}}
 function plainTextFromHtml(value){const d=new DOMParser().parseFromString(value||'','text/html');return (d.body.textContent||'').replace(/\s+/g,' ').trim();}
 function wordCount(value){const t=plainTextFromHtml(value||'');return t?t.split(/\s+/).filter(Boolean).length:0;}
 function updateWordCount(){const t=plainTextFromHtml(editor.innerHTML);$('#wordCount').textContent=wordCount(editor.innerHTML)+' words · '+t.length+' characters';$('#chapterAccessLabel').textContent=$('#chapterFree').checked?'Free Preview':'Premium';}
@@ -52,21 +56,35 @@ $('#chapterList').addEventListener('dragend',()=>{draggedChapterId=null;document
 $('#chapterSearch').addEventListener('input',window.renderWritingChapterList);
 $('#previousChapter').onclick=()=>{const list=selectedChapters(),ix=list.findIndex(c=>c.id===activeChapterId);if(ix>0)openChapter(list[ix-1].id)};$('#nextChapter').onclick=()=>{const list=selectedChapters(),ix=list.findIndex(c=>c.id===activeChapterId);if(ix>=0&&ix<list.length-1)openChapter(list[ix+1].id)};
 function updateEditorFromChapter(c){loadingChapter=true;activeChapterId=c?.id||null;titleInput.value=c?.title||'';editor.innerHTML=safeStoredHtml(c?.content||'');$('#chapterFree').checked=!!c?.is_free;$('#chapterPublication').value=c?.publication_status||'draft';updateWordCount();setSaveState(c?'Saved':'New draft',c?.publication_status||'draft');$('#lastSaved').textContent=c?.updated_at?'Last updated: '+new Date(c.updated_at).toLocaleString():'Not saved yet';loadingChapter=false;window.renderWritingChapterList();updateChapterNavigation();}
-function openChapter(id){
- const c=chapters.find(x=>x.id===id);if(!c)return;let use=c.content||'';
- const backup=localStorage.getItem(backupKey(id));if(backup){try{const b=JSON.parse(backup);if(b.updatedAt>new Date(c.updated_at||0).getTime()&&b.html){use=b.html;setEditorMessage('Recovered a newer local draft. Save it to sync with the cloud.')}}catch{}}
- updateEditorFromChapter({...c,content:use});
+function applyLocalBackup(c,b){
+ updateEditorFromChapter({...c,title:b.title??c?.title??'',content:b.html,is_free:b.free??c?.is_free,publication_status:b.publicationStatus??c?.publication_status});
+ setSaveState('Local recovery','draft');
+ setEditorMessage('Recovered a local draft that is newer than the cloud copy. Review it, then choose Save now to sync it.');
 }
-function startNewChapter(){const novelId=$('#chapterNovel').value;if(!novelId){setEditorMessage('Create or select a novel first.');return}updateEditorFromChapter(null);titleInput.focus();setEditorMessage('New chapter draft. It will be created when saved.');}
-function markDirty(){if(loadingChapter)return;setSaveState('Unsaved changes','draft');updateWordCount();if(activeChapterId)localStorage.setItem(backupKey(activeChapterId),JSON.stringify({html:editor.innerHTML,title:titleInput.value,free:$('#chapterFree').checked,updatedAt:Date.now()}));clearTimeout(saveTimer);saveTimer=setTimeout(()=>saveChapter(false),1200);}
+function openChapter(id){
+ const c=chapters.find(x=>x.id===id);if(!c)return;
+ const backup=readLocalBackup(backupKey(id));
+ const cloudTime=Date.parse(c.updated_at||'')||0,localTime=Number(backup?.updatedAt)||0;
+ if(backup&&backup.html&&localTime>cloudTime){applyLocalBackup(c,backup);return;}
+ updateEditorFromChapter(c);setEditorMessage('');
+}
+function restoreNewChapterDraft(novelId){
+ const b=readLocalBackup(newDraftKey(novelId));if(!b)return false;
+ updateEditorFromChapter({id:null,title:b.title||'',content:b.html,is_free:!!b.free,publication_status:b.publicationStatus||'draft'});
+ setSaveState('Local draft recovered','draft');
+ setEditorMessage('Recovered an unsaved new chapter from this device. Review it, then choose Save now to create it in the cloud.');
+ return true;
+}
+function startNewChapter(){const novelId=$('#chapterNovel').value;if(!novelId){setEditorMessage('Create or select a novel first.');return}if(!restoreNewChapterDraft(novelId)){updateEditorFromChapter(null);setEditorMessage('New chapter draft. Changes are backed up on this device until saved to the cloud.')}titleInput.focus();}
+function markDirty(){if(loadingChapter)return;setSaveState('Unsaved changes','draft');updateWordCount();const novelId=$('#chapterNovel').value;if(novelId){const key=activeChapterId?backupKey(activeChapterId):newDraftKey(novelId);writeLocalBackup(key,{html:editor.innerHTML,title:titleInput.value,free:$('#chapterFree').checked,publicationStatus:$('#chapterPublication').value,novelId,chapterId:activeChapterId||null});}clearTimeout(saveTimer);saveTimer=setTimeout(()=>saveChapter(false),1200);}
 async function saveChapter(manual=true){
  clearTimeout(saveTimer);const novelId=$('#chapterNovel').value,title=titleInput.value.trim();if(!novelId){setEditorMessage('Pilih novel dahulu.');return}if(!title){setEditorMessage('Masukkan tajuk bab sebelum simpan.');titleInput.focus();return}
  const htmlContent=editor.innerHTML.trim();if(!plainTextFromHtml(htmlContent)){setEditorMessage('Manuskrip masih kosong.');return}
  const btn=$('#saveChapter');btn.disabled=true;setSaveState('Saving…','draft');setEditorMessage('Menyimpan manuskrip…');
  const payload={novel_id:novelId,title,content:htmlContent,is_free:$('#chapterFree').checked,publication_status:$('#chapterPublication').value};
- try{let result;if(activeChapterId){result=await db.from('chapters').update(payload).eq('id',activeChapterId).select('*').single();}else{const next=Math.max(0,...chapters.filter(c=>c.novel_id===novelId).map(c=>c.chapter_number))+1;result=await db.from('chapters').insert({...payload,chapter_number:next}).select('*').single();}
- if(result.error)throw result.error;const saved=result.data,ix=chapters.findIndex(c=>c.id===saved.id);if(ix>=0)chapters[ix]=saved;else chapters.push(saved);activeChapterId=saved.id;localStorage.removeItem(backupKey(saved.id));setSaveState('Saved',saved.publication_status||'draft');$('#lastSaved').textContent='Last updated: '+new Date(saved.updated_at||Date.now()).toLocaleString();setEditorMessage('Manuskrip berjaya disimpan ke Supabase.');window.renderWritingChapterList();updateChapterNavigation();
- }catch(err){setSaveState('Cloud save failed','draft');if(activeChapterId)localStorage.setItem(backupKey(activeChapterId),JSON.stringify({html:htmlContent,title,free:$('#chapterFree').checked,updatedAt:Date.now()}));setEditorMessage('Gagal simpan ke cloud. Salinan pemulihan setempat dikekalkan. '+(err.message||String(err)));}finally{btn.disabled=false;}
+ try{let result;if(activeChapterId){result=await db.from('chapters').update(payload).eq('id',activeChapterId).select('*').single();}else{const next=Math.max(0,...chapters.filter(c=>c.novel_id===novelId).map(c=>c.chapter_number))+1;const draft=readLocalBackup(newDraftKey(novelId));const insertPayload={...payload,chapter_number:next};if(draft?.draftId)insertPayload.id=draft.draftId;result=await db.from('chapters').insert(insertPayload).select('*').single();}
+ if(result.error)throw result.error;const saved=result.data,ix=chapters.findIndex(c=>c.id===saved.id);if(ix>=0)chapters[ix]=saved;else chapters.push(saved);activeChapterId=saved.id;removeLocalBackup(backupKey(saved.id));removeLocalBackup(newDraftKey(novelId));setSaveState('Saved',saved.publication_status||'draft');$('#lastSaved').textContent='Last updated: '+new Date(saved.updated_at||Date.now()).toLocaleString();setEditorMessage('Manuskrip berjaya disimpan ke Supabase.');window.renderWritingChapterList();updateChapterNavigation();
+ }catch(err){setSaveState('Cloud save failed','draft');const key=activeChapterId?backupKey(activeChapterId):newDraftKey(novelId);writeLocalBackup(key,{html:htmlContent,title,free:$('#chapterFree').checked,publicationStatus:$('#chapterPublication').value,novelId,chapterId:activeChapterId||null});setEditorMessage('Gagal simpan ke cloud. Salinan pemulihan setempat dikekalkan pada peranti ini. '+(err.message||String(err)));}finally{btn.disabled=false;}
 }
 editor.addEventListener('input',markDirty);titleInput.addEventListener('input',markDirty);$('#chapterFree').addEventListener('change',markDirty);$('#chapterPublication').addEventListener('change',markDirty);
 document.querySelectorAll('.editor-toolbar [data-cmd]').forEach(b=>{b.addEventListener('mousedown',e=>e.preventDefault());b.onclick=()=>{editor.focus();document.execCommand(b.dataset.cmd,false,null);markDirty();};});
@@ -74,4 +92,29 @@ document.querySelectorAll('.editor-toolbar [data-block]').forEach(b=>b.onclick=(
 $('#clearFormat').onclick=()=>{editor.focus();document.execCommand('removeFormat',false,null);markDirty();};
 $('#newChapter').onclick=startNewChapter;$('#saveChapter').onclick=()=>saveChapter(true);
 $('#exportChapter').onclick=()=>{const title=titleInput.value.trim()||'NOCTAVIA Chapter',doc='<!doctype html><meta charset="utf-8"><title>'+esc(title)+'</title><article>'+editor.innerHTML+'</article>',blob=new Blob([doc],{type:'text/html;charset=utf-8'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=title.replace(/[^a-z0-9-_ ]/gi,'').trim().replace(/\s+/g,'-')+'.html';a.click();URL.revokeObjectURL(url);};
-const previousLoadAll=loadAll;loadAll=async function(){await previousLoadAll();window.renderWritingChapterList();if(!activeChapterId&&selectedChapters().length)openChapter(selectedChapters()[0].id);};
+const previousLoadAll=loadAll;loadAll=async function(){await previousLoadAll();window.renderWritingChapterList();const pendingNovel=novels.find(n=>readLocalBackup(newDraftKey(n.id)));if(pendingNovel){$('#chapterNovel').value=pendingNovel.id;window.renderWritingChapterList();restoreNewChapterDraft(pendingNovel.id);return;}if(!activeChapterId&&selectedChapters().length)openChapter(selectedChapters()[0].id);};
+
+
+// NOCTAVIA Phase 2.4 · Workspace backup and non-destructive restore
+(function installWorkspaceBackup(){
+ const $id=id=>document.getElementById(id);
+ const cleanNovel=n=>({id:n.id,title:n.title,slug:n.slug,genre:n.genre,cover_url:n.cover_url??null,price:n.price,free_chapter_count:n.free_chapter_count,status:n.status,synopsis:n.synopsis??'',currency:n.currency??'MYR'});
+ const cleanChapter=c=>({id:c.id,novel_id:c.novel_id,chapter_number:c.chapter_number,title:c.title,content:c.content??'',is_free:!!c.is_free,publication_status:c.publication_status||'draft'});
+ function downloadJson(data,name){const blob=new Blob([JSON.stringify(data,null,2)],{type:'application/json'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1500);}
+ function collectLocalDrafts(){const out=[];try{for(let i=0;i<localStorage.length;i++){const k=localStorage.key(i);if(k&&(/^noctavia-manuscript-/.test(k)||/^noctavia-new-manuscript-/.test(k))){const raw=localStorage.getItem(k);if(raw){try{out.push({key:k,value:JSON.parse(raw)})}catch{}}}}}catch{}return out;}
+ function makeBackup(){return {format:'NOCTAVIA_WORKSPACE_BACKUP',version:1,createdAt:new Date().toISOString(),brand:'NOCTAVIA',novels:novels.map(cleanNovel),chapters:chapters.map(cleanChapter),localDrafts:collectLocalDrafts()};}
+ function validBackup(x){if(!x||x.format!=='NOCTAVIA_WORKSPACE_BACKUP'||x.version!==1||!Array.isArray(x.novels)||!Array.isArray(x.chapters))throw new Error('Backup format is not recognised. Choose a NOCTAVIA Phase 2.4 JSON backup.');if(x.novels.length>5000||x.chapters.length>50000)throw new Error('Backup exceeds the supported record limit.');const ids=new Set(x.novels.map(n=>n&&n.id));if(x.novels.some(n=>!n||typeof n.id!=='string'||typeof n.title!=='string'))throw new Error('Backup contains an invalid novel record.');if(x.chapters.some(c=>!c||typeof c.id!=='string'||typeof c.novel_id!=='string'||typeof c.title!=='string'||typeof c.content!=='string'||!ids.has(c.novel_id)))throw new Error('Backup contains an invalid chapter or a chapter linked to a missing novel.');return true;}
+ const backupBtn=$id('backupWorkspace'),restoreBtn=$id('restoreWorkspace'),fileInput=$id('restoreWorkspaceFile');
+ if(backupBtn)backupBtn.addEventListener('click',()=>{try{downloadJson(makeBackup(),'NOCTAVIA-workspace-backup-'+new Date().toISOString().slice(0,10)+'.json');setEditorMessage('Workspace backup downloaded. Keep a copy somewhere safe.');}catch(e){setEditorMessage('Backup failed: '+e.message);}});
+ if(restoreBtn&&fileInput){restoreBtn.addEventListener('click',()=>fileInput.click());fileInput.addEventListener('change',async()=>{const file=fileInput.files?.[0];if(!file)return;try{if(file.size>50*1024*1024)throw new Error('File is larger than 50 MB.');const parsed=JSON.parse(await file.text());validBackup(parsed);if(!confirm('Before restoring, NOCTAVIA will download a safety backup of the current workspace. Restore will insert or update matching IDs and will NOT delete other cloud records. Continue?'))return;
+ // Download safety copy before any database writes.
+ downloadJson(makeBackup(),'NOCTAVIA-pre-restore-safety-'+new Date().toISOString().replace(/[:.]/g,'-')+'.json');
+ const novelRows=parsed.novels.map(n=>({...n}));
+ const chapterRows=parsed.chapters.map(c=>({...c}));
+ if(novelRows.length){const r=await db.from('novels').upsert(novelRows,{onConflict:'id'});if(r.error)throw r.error;}
+ if(chapterRows.length){const r=await db.from('chapters').upsert(chapterRows,{onConflict:'id'});if(r.error)throw r.error;}
+ // Restore browser-local drafts only after cloud data writes succeed.
+ if(Array.isArray(parsed.localDrafts)){for(const item of parsed.localDrafts){if(item&&typeof item.key==='string'&&/^noctavia-(?:manuscript|new-manuscript)-[\w-]+$/.test(item.key)&&item.value&&typeof item.value.html==='string'){try{localStorage.setItem(item.key,JSON.stringify(item.value));}catch{}}}}
+ await loadAll();setEditorMessage('Restore completed. Matching novels and chapters were inserted or updated. No cloud records were deleted.');alert('NOCTAVIA restore completed. Please review the novels and chapters.');
+ }catch(e){setEditorMessage('Restore failed: '+(e.message||String(e)));alert('Restore failed: '+(e.message||String(e)));}finally{fileInput.value='';}});}
+})();
